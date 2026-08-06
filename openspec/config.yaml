@@ -1,0 +1,91 @@
+schema: spec-driven
+
+# Project context — shown to the AI when creating every artifact.
+# This is our team's first Python project; specs must be precise and
+# self-contained (exact files, commands, conventions). Build to OUR need;
+# upstream contribution is deferred and must never distort a design.
+context: |
+  Project: a fork of Basic Memory (BM) — a local-first, MCP-based knowledge
+  management system. We maintain a custom distribution: a `custom` branch of
+  `examples/basic-memory/` (vendored upstream BM source) rebased periodically
+  against `upstream/main`. Each customization is ONE clean, atomic commit.
+  Design principle: every customization is "add a feature" or "fix a bug" —
+  NEVER "change an architecture." This keeps rebases clean and upstream PRs
+  viable.
+
+  GUIDING PRINCIPLE (carries into every spec): build to our need; upstream is a
+  later, optional guest. The fork exists to unblock our POC->main merge, not to
+  produce upstream PRs. Acceptance bar in every spec is "works for us, cleanly"
+  — NEVER "designed to maximize upstream merge odds." We do not contort a design
+  to anticipate maintainer taste. Upstream communication is deferred until AFTER
+  our merge to main.
+
+  AUDIENCE: this is the team's first Python project. Specs MUST name exact
+  files, commands, and conventions so an implementer can work straight from the
+  spec without independently rediscovering BM's layout. Lean on the vendored
+  source at `examples/basic-memory/` for exact wiring points.
+
+  TOOLING: `uv` (package manager) + `just` (task runner). Python 3.12+, full
+  type hints (uses 3.12 `type` aliases and PEP 695 type params), 100-char lines.
+  Lint+format: `ruff`. Types: `ty` (pyright available). Setup: `just install`
+  (-> `uv sync`).
+
+  TESTS — pytest, two homes:
+  - `tests/` — unit (fast, mocked; in-memory SQLite for DB code).
+  - `test-int/` — integration (real FS + real DB; SQLite AND Postgres via
+    testcontainers). Avoid mocking inside integration tests.
+  - `testpaths = ["tests", "test-int", "plugins"]`; `asyncio_mode = "strict"`
+    (async tests need `@pytest.mark.asyncio`).
+  - Markers: `benchmark`, `slow`, `postgres`, `windows`, `smoke`, `semantic`,
+    `live`. Use them.
+  - Unit tests live in `tests/` mirroring the module path; anything touching
+    filesystem or DB goes in `test-int/`.
+
+  RUN COMMANDS (exact):
+  - `just test` — full gate: all tests, SQLite + Postgres (testcontainers).
+  - `just test-sqlite` — all tests against SQLite only.
+  - `just test-unit-sqlite` — unit tests, SQLite.
+  - `just test-int-sqlite` — integration tests, SQLite.
+  - `just test-smoke` — MCP smoke flow.
+  - `just fast-test` — testmon (only tests impacted by changed code).
+  - `just fast-check` — ruff `--fix` + ruff format + `ty` typecheck (NO tests).
+  - `just check` — `just fix` + `just format` + `just typecheck`.
+  - `just coverage` — HTML coverage report.
+
+  COVERAGE — "practical 100%": `--cov=basic_memory` is on by default
+  (`addopts`); new code in covered modules MUST be covered. OMITTED from
+  enforcement (relevant to us): `cli/**`, `watch_service.py`, `db.py`,
+  `services/initialization.py`, `sync/sync_service.py`, `background_sync.py`,
+  `services/migration_service.py`, auth providers. Consequence: a customization
+  whose code lives in an omitted path (e.g. the `bm watch` CLI in `cli/**`) is
+  validated by integration/smoke tests, NOT unit coverage. Do NOT fight the omit
+  list and do NOT sneak uncovered code into a covered module.
+
+  LOCAL LOOP: `just fast-check` (fix + format + typecheck, no tests) +
+  `just fast-test` (testmon). FULL GATE before handoff: `just test`.
+
+  COMMITS: sign every commit with `git commit -s` (DCO / `Signed-off-by:`) from
+  the start. Optional for fork-only commits, mandatory the moment we submit
+  upstream — costs nothing to do always. One customization = one commit.
+
+  UPSTREAM PR GATES (context only — we are NOT submitting yet): PR against
+  `main`, branch `feature/...`/`fix/...`; DCO; CLA (`CLA.md`); AGPL-3.0; CI
+  green; PR description = what / why / how-tested / related issue. Create an
+  issue to discuss before non-trivial PRs.
+
+# Per-artifact rules — direct what MUST appear in each artifact file.
+rules:
+  proposal:
+    - State the customization's acceptance bar in one line near the top.
+    - Name the exact source files (under `src/basic_memory/`) that change or are added.
+    - Restate the guiding principle: build to our need; upstream deferred; acceptance is "works for us, cleanly."
+    - Include a "Non-goals" section listing what is explicitly out of scope (from the idea file).
+  design:
+    - Include a section titled "Upstream conventions — contributing & testing" reproducing the tooling, test, coverage, run-command, and commit conventions so an implementer sees them inline.
+    - Name exact wiring points (file + symbol + approximate line) drawn from the vendored source at `examples/basic-memory/`.
+    - State the exact `just ...` command(s) that prove the change and the specific test(s) that must pass.
+    - Call out any coverage-omit interaction (e.g. code under `cli/**` is validated by integration/smoke, not unit coverage).
+  tasks:
+    - Each task is a small, verifiable step (edit a named file / symbol, add a named test, run a named command).
+    - Include the verbatim acceptance command(s) (the exact `just ...` invocation) and the test(s) that prove the customization.
+    - End with a final task that runs the full gate (`just check` + `just test-sqlite`) and signs the commit (`git commit -s`).

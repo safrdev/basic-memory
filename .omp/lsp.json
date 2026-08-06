@@ -1,0 +1,16 @@
+{
+  "servers": {
+    "typescript-language-server": {
+      "command": "typescript-language-server",
+      "args": ["--stdio"],
+      "fileTypes": [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+      "rootMarkers": ["package.json", "tsconfig.json", "jsconfig.json"]
+    },
+    "pyright": {
+      "command": "uv",
+      "args": ["run", "pyright-langserver", "--stdio"],
+      "fileTypes": [".py"],
+      "rootMarkers": ["pyproject.toml"]
+    }
+  }
+}

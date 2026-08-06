@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-08-06
+goal: " filtering matches inline observation #tags in addition to entity
+  frontmatter tags"
