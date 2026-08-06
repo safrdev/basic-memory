@@ -10,6 +10,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import override, Any
 
+from pathspec import PathSpec
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -81,6 +83,11 @@ from basic_memory.services import FileService
 from basic_memory.services.exceptions import FileOperationError
 
 
+def _ignore(*patterns: str) -> PathSpec[Any]:
+    """Build a compiled gitignore PathSpec; ``_ignore()`` ignores nothing."""
+    return PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+
+
 def test_local_project_index_file_paths_filter_and_sort(tmp_path: Path) -> None:
     """Local project scans use the same ignore and storage-event path rules."""
     (tmp_path / "notes").mkdir()
@@ -95,7 +102,7 @@ def test_local_project_index_file_paths_filter_and_sort(tmp_path: Path) -> None:
     (tmp_path / "ignored" / "skip.md").write_text("# Skip\n", encoding="utf-8")
     (tmp_path / ".hidden" / "secret.md").write_text("# Secret\n", encoding="utf-8")
 
-    assert local_project_index_file_paths(tmp_path, ignore_patterns={"ignored"}) == (
+    assert local_project_index_file_paths(tmp_path, ignore_patterns=_ignore("ignored")) == (
         "notes/a.md",
         "notes/b.md",
         "notes/image.png",
@@ -118,7 +125,7 @@ async def test_local_project_index_observed_file_source_returns_runtime_targets(
 
     observed = await LocalProjectIndexObservedFileSource(
         FileService(tmp_path),
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
     ).list_observed_index_files()
 
     assert observed == (
@@ -156,7 +163,7 @@ async def test_local_project_index_observed_file_source_carries_unreadable_files
 
     observed = await LocalProjectIndexObservedFileSource(
         file_service,
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
     ).list_observed_index_files()
 
     assert [target.path for target in observed] == ["notes/a.md", "notes/b.md"]
@@ -188,7 +195,7 @@ async def test_local_project_index_observed_file_source_drops_confirmed_missing_
 
     observed = await LocalProjectIndexObservedFileSource(
         file_service,
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
     ).list_observed_index_files()
 
     assert [target.path for target in observed] == ["notes/a.md"]
@@ -215,7 +222,7 @@ async def test_local_project_index_observed_file_source_carries_files_when_probe
 
     observed = await LocalProjectIndexObservedFileSource(
         file_service,
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
     ).list_observed_index_files()
 
     assert observed == (RuntimeObservedIndexFile(path="notes/a.md"),)
@@ -2763,7 +2770,7 @@ async def test_local_project_index_observed_source_reuses_checksum_when_stat_mat
 
     observed = await LocalProjectIndexObservedFileSource(
         file_service,
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
         indexed_stat_source=_StaticIndexedFileStatSource(indexed_stats),
     ).list_observed_index_files()
 
@@ -2811,7 +2818,7 @@ async def test_local_project_index_observed_source_carries_indexed_files_under_u
 
     observed = await LocalProjectIndexObservedFileSource(
         FileService(tmp_path),
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
         indexed_stat_source=_StaticIndexedFileStatSource(indexed_stats),
     ).list_observed_index_files()
 
@@ -2860,7 +2867,7 @@ async def test_local_project_index_observed_source_hashes_without_stat_source(
 
     observed = await LocalProjectIndexObservedFileSource(
         file_service,
-        ignore_patterns=set(),
+        ignore_patterns=_ignore(),
     ).list_observed_index_files()
 
     assert observed == (

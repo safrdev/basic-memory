@@ -4,9 +4,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import override, cast
+from typing import Any, override, cast
 
 import pytest
+from pathspec import PathSpec
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 from watchfiles import Change
 
 from basic_memory.index.local_moves import (
@@ -36,6 +38,11 @@ from basic_memory.runtime.storage import (
     RuntimeJobCounts,
     RuntimeStorageEventOperation,
 )
+
+
+def _ignore(*patterns: str) -> PathSpec[Any]:
+    """Build a compiled gitignore PathSpec; ``_ignore()`` ignores nothing."""
+    return PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
 
 
 def project_reference(project_path: str) -> ProjectRuntimeReference:
@@ -300,8 +307,8 @@ def test_local_watch_project_change_batches_route_changes_to_projects(tmp_path: 
             (Change.added, str(outside_note)),
         ),
         ignore_patterns_by_project_root={
-            alpha_root.resolve(): set(),
-            beta_root.resolve(): set(),
+            alpha_root.resolve(): _ignore(),
+            beta_root.resolve(): _ignore(),
         },
     )
 
@@ -333,8 +340,8 @@ def test_local_watch_project_change_batches_route_nested_to_deepest(tmp_path: Pa
         projects=(parent, child),  # parent first — the failing order before the fix
         changes=((Change.added, str(child_note)),),
         ignore_patterns_by_project_root={
-            parent_root.resolve(): set(),
-            child_root.resolve(): set(),
+            parent_root.resolve(): _ignore(),
+            child_root.resolve(): _ignore(),
         },
     )
 
@@ -364,8 +371,8 @@ def test_local_watch_project_change_batches_drop_ignored_nested_child_file(
         changes=((Change.added, str(ignored_note)),),
         ignore_patterns_by_project_root={
             # Parent would happily index it, but the deepest owner (child) ignores it.
-            parent_root.resolve(): set(),
-            child_root.resolve(): {"ignored.md"},
+            parent_root.resolve(): _ignore(),
+            child_root.resolve(): _ignore("ignored.md"),
         },
     )
 
@@ -388,7 +395,7 @@ def test_local_watch_project_change_batches_apply_project_ignore_patterns(tmp_pa
             (Change.added, str(ignored_note)),
             (Change.added, str(kept_note)),
         ),
-        ignore_patterns_by_project_root={project_root.resolve(): {"ignored.md"}},
+        ignore_patterns_by_project_root={project_root.resolve(): _ignore("ignored.md")},
     )
 
     assert batches == (

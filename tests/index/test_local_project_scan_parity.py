@@ -2,8 +2,11 @@
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pathspec import PathSpec
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
 import basic_memory.index.local_project as local_project
 from basic_memory.index.local_project import (
@@ -14,6 +17,11 @@ from basic_memory.index.local_project import (
     scan_local_project_index_files,
 )
 from basic_memory.services import FileService
+
+
+def _ignore(*patterns: str) -> PathSpec[Any]:
+    """Build a compiled gitignore PathSpec; ``_ignore()`` ignores nothing."""
+    return PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
 
 
 def test_local_project_index_file_paths_skips_unreadable_entries(
@@ -35,7 +43,7 @@ def test_local_project_index_file_paths_skips_unreadable_entries(
 
     monkeypatch.setattr(Path, "is_file", is_file_or_permission_error)
 
-    assert local_project_index_file_paths(tmp_path, ignore_patterns=set()) == ("accessible.md",)
+    assert local_project_index_file_paths(tmp_path, ignore_patterns=_ignore()) == ("accessible.md",)
 
 
 def test_local_project_index_file_paths_keeps_discovered_files_when_walk_fails(
@@ -53,7 +61,9 @@ def test_local_project_index_file_paths_keeps_discovered_files_when_walk_fails(
 
     monkeypatch.setattr(local_project.os, "walk", walk_then_permission_error)
 
-    assert local_project_index_file_paths(project_root, ignore_patterns=set()) == ("accessible.md",)
+    assert local_project_index_file_paths(project_root, ignore_patterns=_ignore()) == (
+        "accessible.md",
+    )
 
 
 def test_local_project_index_file_paths_prunes_ignored_directories(
@@ -79,7 +89,7 @@ def test_local_project_index_file_paths_prunes_ignored_directories(
 
     monkeypatch.setattr(Path, "is_file", recording_is_file)
 
-    result = local_project_index_file_paths(project_root, ignore_patterns={"node_modules"})
+    result = local_project_index_file_paths(project_root, ignore_patterns=_ignore("node_modules"))
 
     assert result == ("keep.md",)
     # Pruning means the walker never descended into (or stat'd) the ignored dirs.
@@ -113,7 +123,7 @@ def test_scan_local_project_index_files_records_unreadable_subdirectory(
 
     monkeypatch.setattr(local_project.os, "walk", walk_with_locked_scandir_error)
 
-    scan = scan_local_project_index_files(project_root, ignore_patterns=set())
+    scan = scan_local_project_index_files(project_root, ignore_patterns=_ignore())
 
     assert scan.file_paths == ("keep.md",)
     assert scan.unreadable_directories == ("locked",)
@@ -156,7 +166,7 @@ def test_local_project_index_file_paths_aborts_when_root_unreadable(tmp_path: Pa
     missing_root = tmp_path / "missing-root"
 
     with pytest.raises(OSError):
-        local_project_index_file_paths(missing_root, ignore_patterns=set())
+        local_project_index_file_paths(missing_root, ignore_patterns=_ignore())
 
 
 def test_local_project_index_file_paths_skips_symlinked_files(tmp_path: Path) -> None:
@@ -171,7 +181,7 @@ def test_local_project_index_file_paths_skips_symlinked_files(tmp_path: Path) ->
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not supported on this platform")
 
-    assert local_project_index_file_paths(project_root, ignore_patterns=set()) == ("keep.md",)
+    assert local_project_index_file_paths(project_root, ignore_patterns=_ignore()) == ("keep.md",)
 
 
 @pytest.mark.asyncio

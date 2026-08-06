@@ -13,9 +13,9 @@ Dependency note (verified against `pyproject.toml` + `uv.lock`): `pathspec` is *
 
 **Goals:**
 - `.bmignore` is honored **per-project**, merged with the global file, with **project overriding global**.
-- Ignore matching uses real gitignore semantics via `pathspec.PathSpec.from_lines("gitwildmatch", …)` — negation, `**`, nested paths, directory-only rules all work.
+- Ignore matching uses real gitignore semantics via pathspec's `GitIgnoreSpecPattern` (the non-deprecated class; `"gitwildmatch"` is deprecated in pathspec 1.x) — negation, `**`, nested paths, directory-only rules all work.
 - Merge order is **authoritative-correct**: `.gitignore` first (baseline), `.bmignore` last (final word, can `!un-ignore`).
-- Zero caller changes; the rewrite is contained to `ignore_utils.py`.
+- Contained to `ignore_utils.py` plus three type-adaptation sites: `local_project.py` and `filesystem.py` widen their ignore-pattern type aliases (`set[str]` → `PathSpec[Any]`), and `project_zip_import.py`'s in-archive pattern builder returns a `PathSpec`. No routing caller changes.
 - Ships with tests proving the new semantics and stays green under the fork's quality gates.
 
 **Non-Goals:**

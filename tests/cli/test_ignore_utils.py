@@ -1,5 +1,8 @@
 """Tests for ignore_utils module."""
 
+from pathspec import PathSpec
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
+
 import tempfile
 from pathlib import Path
 
@@ -28,24 +31,30 @@ def test_get_bmignore_path_defaults_under_home(tmp_path, monkeypatch):
     assert get_bmignore_path() == tmp_path / ".basic-memory" / ".bmignore"
 
 
-def test_load_default_patterns_only():
-    """Test loading default patterns when no .gitignore exists."""
+def test_load_default_patterns_only(monkeypatch):
+    """With no project ignore files, only the global .bmignore defaults apply."""
+    # Isolate the global layer so the test does not depend on the host's .bmignore.
+    monkeypatch.setattr(
+        "basic_memory.ignore_utils.load_bmignore_patterns",
+        lambda: list(DEFAULT_IGNORE_PATTERNS),
+    )
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
         patterns = load_gitignore_patterns(temp_path)
 
-        # Should include all default patterns
-        assert DEFAULT_IGNORE_PATTERNS.issubset(patterns)
-        # Should only have default patterns (no custom ones)
-        assert patterns == DEFAULT_IGNORE_PATTERNS
+        patterns_list = [p.pattern for p in patterns.patterns]
+        assert set(patterns_list) == set(DEFAULT_IGNORE_PATTERNS)
 
 
-def test_load_patterns_with_gitignore():
-    """Test loading patterns from .gitignore file."""
+def test_load_patterns_with_gitignore(monkeypatch):
+    """Project .gitignore patterns are layered on top of the global defaults."""
+    monkeypatch.setattr(
+        "basic_memory.ignore_utils.load_bmignore_patterns",
+        lambda: list(DEFAULT_IGNORE_PATTERNS),
+    )
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
 
-        # Create a .gitignore file
         gitignore_content = """
 # Python
 *.pyc
@@ -60,67 +69,74 @@ secrets/
 temp_*
 """
         (temp_path / ".gitignore").write_text(gitignore_content)
-
         patterns = load_gitignore_patterns(temp_path)
 
-        # Should include default patterns
-        assert DEFAULT_IGNORE_PATTERNS.issubset(patterns)
+        patterns_list = [p.pattern for p in patterns.patterns]
 
-        # Should include custom patterns from .gitignore
-        assert "*.pyc" in patterns
-        assert "__pycache__/" in patterns
-        assert "node_modules/" in patterns
-        assert "*.log" in patterns
-        assert "secrets/" in patterns
-        assert "temp_*" in patterns
+        assert set(DEFAULT_IGNORE_PATTERNS).issubset(patterns_list)
+        assert "*.pyc" in patterns_list
+        assert "__pycache__/" in patterns_list
+        assert "node_modules/" in patterns_list
+        assert "*.log" in patterns_list
+        assert "secrets/" in patterns_list
+        assert "temp_*" in patterns_list
 
-        # Should skip comments and empty lines
-        assert "# Python" not in patterns
-        assert "# Node" not in patterns
-        assert "# Custom" not in patterns
+        # Comments and empty lines are skipped.
+        assert "# Python" not in patterns_list
+        assert "# Node" not in patterns_list
+        assert "# Custom" not in patterns_list
 
 
-def test_load_patterns_empty_gitignore():
-    """Test loading patterns with empty .gitignore file."""
+def test_load_patterns_empty_gitignore(monkeypatch):
+    """An empty project .gitignore leaves only the global .bmignore defaults."""
+    monkeypatch.setattr(
+        "basic_memory.ignore_utils.load_bmignore_patterns",
+        lambda: list(DEFAULT_IGNORE_PATTERNS),
+    )
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
-
-        # Create empty .gitignore file
         (temp_path / ".gitignore").write_text("")
-
         patterns = load_gitignore_patterns(temp_path)
 
-        # Should only have default patterns
-        assert patterns == DEFAULT_IGNORE_PATTERNS
+        patterns_list = [p.pattern for p in patterns.patterns]
+        assert set(patterns_list) == set(DEFAULT_IGNORE_PATTERNS)
 
 
-def test_load_patterns_unreadable_gitignore():
-    """Test graceful handling of unreadable .gitignore file."""
+def test_load_patterns_unreadable_gitignore(monkeypatch):
+    """An unreadable project .gitignore is skipped, leaving the global defaults."""
+    monkeypatch.setattr(
+        "basic_memory.ignore_utils.load_bmignore_patterns",
+        lambda: list(DEFAULT_IGNORE_PATTERNS),
+    )
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
 
-        # Create .gitignore file with restricted permissions
         gitignore_file = temp_path / ".gitignore"
         gitignore_file.write_text("*.log")
         gitignore_file.chmod(0o000)  # No read permissions
 
         try:
             patterns = load_gitignore_patterns(temp_path)
+            patterns_list = [p.pattern for p in patterns.patterns]
 
-            # On Windows, chmod might not work as expected, so we need to check
-            # if the file is actually unreadable
+            # chmod(0o000) is best-effort: some platforms (notably Windows)
+            # still let the owner read. Probe the actual outcome rather than
+            # assuming the permission took effect.
+            actually_unreadable = False
             try:
                 with gitignore_file.open("r"):
                     pass
-                # If we can read it, the test environment doesn't support this scenario
-                # In this case, the patterns should include *.log
-                assert "*.log" in patterns
             except (PermissionError, OSError):
-                # File is actually unreadable, should fallback to default patterns only
-                assert patterns == DEFAULT_IGNORE_PATTERNS
-                assert "*.log" not in patterns
+                actually_unreadable = True
+
+            if actually_unreadable:
+                # Unreadable .gitignore is skipped -> only .bmignore defaults.
+                assert "*.log" not in patterns_list
+                assert set(patterns_list) == set(DEFAULT_IGNORE_PATTERNS)
+            else:
+                # Platform ignored chmod -> *.log loaded alongside defaults.
+                assert "*.log" in patterns_list
         finally:
-            # Restore permissions for cleanup
             gitignore_file.chmod(0o644)
 
 
@@ -158,7 +174,8 @@ def test_should_ignore_default_patterns():
         ]
 
         for file_path, should_be_ignored in test_cases:
-            result = should_ignore_path(file_path, temp_path, patterns)
+            pathspec = PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+            result = should_ignore_path(file_path, temp_path, pathspec)
             assert result == should_be_ignored, (
                 f"Failed for {file_path}: expected {should_be_ignored}, got {result}"
             )
@@ -185,7 +202,8 @@ def test_should_ignore_glob_patterns():
         ]
 
         for file_path, should_be_ignored in test_cases:
-            result = should_ignore_path(file_path, temp_path, patterns)
+            pathspec = PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+            result = should_ignore_path(file_path, temp_path, pathspec)
             assert result == should_be_ignored, f"Failed for {file_path}"
 
 
@@ -207,7 +225,8 @@ def test_should_ignore_directory_patterns():
         ]
 
         for file_path, should_be_ignored in test_cases:
-            result = should_ignore_path(file_path, temp_path, patterns)
+            pathspec = PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+            result = should_ignore_path(file_path, temp_path, pathspec)
             assert result == should_be_ignored, f"Failed for {file_path}"
 
 
@@ -228,13 +247,14 @@ def test_should_ignore_root_relative_patterns():
         ]
 
         for file_path, should_be_ignored in test_cases:
-            result = should_ignore_path(file_path, temp_path, patterns)
+            pathspec = PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+            result = should_ignore_path(file_path, temp_path, pathspec)
             assert result == should_be_ignored, f"Failed for {file_path}"
 
 
 def test_should_ignore_invalid_relative_path():
     """Test handling of paths that cannot be made relative to base."""
-    patterns = {"*.pyc"}
+    patterns = PathSpec.from_lines(GitIgnoreSpecPattern, ["*.pyc"])
 
     # File outside of base path should not be ignored
     base_path = Path("/tmp/project")
@@ -265,7 +285,9 @@ def test_filter_files_with_patterns():
             file_path.write_text("test content")
 
         patterns = {"*.pyc", "__pycache__", ".git"}
-        filtered_files, ignored_count = filter_files(files, temp_path, patterns)
+        pathspec = PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+
+        filtered_files, ignored_count = filter_files(files, temp_path, pathspec)
 
         # Should keep valid files
         expected_kept = [
@@ -291,7 +313,9 @@ def test_filter_files_no_patterns():
         ]
 
         patterns = set()
-        filtered_files, ignored_count = filter_files(files, temp_path, patterns)
+        pathspec = PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+
+        filtered_files, ignored_count = filter_files(files, temp_path, pathspec)
 
         assert len(filtered_files) == 3
         assert set(filtered_files) == set(files)
@@ -330,3 +354,56 @@ temp_*
         assert len(filtered_files) == 2
         assert set(filtered_files) == set(expected_kept)
         assert ignored_count == 2  # debug.log, temp_file.txt
+
+
+def test_per_project_bmignore_overrides_global(tmp_path, monkeypatch):
+    """Project .bmignore un-ignores a path the global file ignores."""
+    # Mock the global layer so the test does not depend on the host's .bmignore.
+    monkeypatch.setattr("basic_memory.ignore_utils.load_bmignore_patterns", lambda: ["*.draft.md"])
+    (tmp_path / ".bmignore").write_text("!keep.draft.md\n")
+
+    patterns = load_gitignore_patterns(tmp_path)
+
+    # Project !-rule un-ignores keep.draft.md; global rule still ignores wip.draft.md.
+    assert not should_ignore_path(tmp_path / "keep.draft.md", tmp_path, patterns)
+    assert should_ignore_path(tmp_path / "wip.draft.md", tmp_path, patterns)
+
+
+def test_pathspec_negation(tmp_path):
+    """`!`-negation un-ignores a previously matched path (last-match-wins)."""
+    patterns = PathSpec.from_lines(GitIgnoreSpecPattern, ["build/", "!build/keep.md"])
+
+    assert should_ignore_path(tmp_path / "build" / "output.js", tmp_path, patterns)
+    assert not should_ignore_path(tmp_path / "build" / "keep.md", tmp_path, patterns)
+
+
+def test_double_star_matches_nested(tmp_path):
+    """`docs/**/archive` matches across directory levels."""
+    patterns = PathSpec.from_lines(GitIgnoreSpecPattern, ["docs/**/archive"])
+
+    assert should_ignore_path(tmp_path / "docs" / "a" / "b" / "c" / "archive", tmp_path, patterns)
+    # `**` also matches zero intervening directories.
+    assert should_ignore_path(tmp_path / "docs" / "archive", tmp_path, patterns)
+    assert not should_ignore_path(tmp_path / "src" / "archive", tmp_path, patterns)
+
+
+def test_anchored_nested_path(tmp_path):
+    """`/drafts/wip/` matches only under drafts/wip/ (anchored to base)."""
+    patterns = PathSpec.from_lines(GitIgnoreSpecPattern, ["/drafts/wip/"])
+
+    assert should_ignore_path(tmp_path / "drafts" / "wip" / "note.md", tmp_path, patterns)
+    assert not should_ignore_path(tmp_path / "other" / "wip" / "note.md", tmp_path, patterns)
+
+
+def test_bmignore_authoritative_over_gitignore(tmp_path, monkeypatch):
+    """Project .bmignore !-rule wins over project .gitignore."""
+    # Empty global layer so only the project files under test participate.
+    monkeypatch.setattr("basic_memory.ignore_utils.load_bmignore_patterns", lambda: [])
+    (tmp_path / ".gitignore").write_text("*.log\n")
+    (tmp_path / ".bmignore").write_text("!.git.log\n")
+
+    patterns = load_gitignore_patterns(tmp_path)
+
+    # .bmignore un-ignores .git.log; .gitignore still ignores other *.log.
+    assert not should_ignore_path(tmp_path / ".git.log", tmp_path, patterns)
+    assert should_ignore_path(tmp_path / "app.log", tmp_path, patterns)

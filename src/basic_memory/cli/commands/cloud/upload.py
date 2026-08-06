@@ -215,9 +215,10 @@ def _get_files_to_upload(
         print(f"\nScanning directory: {directory}")
         print("Using .bmignore: Yes")
         print(f"Using .gitignore: {'Yes' if gitignore_exists else 'No'}")
-        print(f"Ignore patterns loaded: {len(ignore_patterns)}")
-        if ignore_patterns and len(ignore_patterns) <= 20:
-            print(f"Patterns: {', '.join(sorted(ignore_patterns))}")
+        pattern_lines = [p.pattern for p in ignore_patterns.patterns]
+        print(f"Ignore patterns loaded: {len(pattern_lines)}")
+        if pattern_lines and len(pattern_lines) <= 20:
+            print(f"Patterns: {', '.join(sorted(pattern_lines))}")
         print()
 
     # Walk through directory

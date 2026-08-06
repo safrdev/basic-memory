@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, override, Protocol
 
 from loguru import logger
+from pathspec import PathSpec
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -103,7 +104,7 @@ from basic_memory.schemas.v2.project_index import (
 from basic_memory.services import FileService
 from basic_memory.services.exceptions import FileOperationError
 
-type LocalProjectIndexIgnorePatterns = set[str]
+type LocalProjectIndexIgnorePatterns = PathSpec[Any]
 
 # rsync-style unchanged heuristic: treat a file as unchanged when its on-disk
 # size and modification time match the indexed row. The 10ms epsilon absorbs

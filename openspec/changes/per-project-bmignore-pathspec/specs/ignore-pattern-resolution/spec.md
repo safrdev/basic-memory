@@ -14,9 +14,9 @@ The ignore-pattern resolver SHALL read a project-local `<project>/.bmignore` fil
 - **AND** a file `notes.tmp` is scanned
 - **THEN** `should_ignore_path` returns `True` for that file
 
-#### Scenario: Existing callers are unchanged
-- **WHEN** `watch_service.py`, `local_project.py`, `knowledge_router.py`, `upload.py`, `filesystem.py`, `local_watch.py`, `bisync_commands.py`, and `project_zip_import.py` invoke ignore resolution
-- **THEN** they call the shared functions with the same signatures and require no edits
+#### Scenario: Routing callers are unchanged
+- **WHEN** `watch_service.py`, `knowledge_router.py`, `upload.py`, `local_watch.py`, and `bisync_commands.py` invoke ignore resolution
+- **THEN** they route exclusively through the shared functions in `ignore_utils.py` with no source edits (the typed sites in `local_project.py`, `filesystem.py`, and `project_zip_import.py` carry ignore-pattern aliases / an in-archive builder widened from `set[str]` to `PathSpec`)
 
 ### Requirement: Project `.bmignore` overrides global `.bmignore`
 
@@ -34,7 +34,7 @@ Where the global and project `.bmignore` files conflict, the project file SHALL 
 
 ### Requirement: Matching follows gitwildmatch (gitignore) semantics
 
-Pattern matching SHALL be performed by `pathspec.PathSpec.from_lines("gitwildmatch", …)`. The resolver MUST support, natively and correctly: `!`-negation (last-match-wins ordering), `**` (match across directory levels), leading-`/` path anchoring, and trailing-`/` directory-only rules. The legacy `fnmatch`-over-a-`Set` matching MUST be removed.
+Pattern matching SHALL be performed via pathspec's `GitIgnoreSpecPattern` (the non-deprecated class providing gitignore semantics; pathspec 1.x deprecates the `"gitwildmatch"` factory name, and `GitIgnoreSpecPattern` is the class `gitwildmatch` wraps). The resolver MUST support, natively and correctly: `!`-negation (last-match-wins ordering), `**` (match across directory levels), leading-`/` path anchoring, and trailing-`/` directory-only rules. The legacy `fnmatch`-over-a-`Set` matching MUST be removed.
 
 #### Scenario: `**` matches across directory levels
 - **WHEN** a `.bmignore` contains `docs/**/archive`

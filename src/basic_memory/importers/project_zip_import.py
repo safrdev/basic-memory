@@ -12,9 +12,16 @@ import re
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from typing import Any
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
-from basic_memory.ignore_utils import DEFAULT_IGNORE_PATTERNS, should_ignore_path
+from pathspec import PathSpec
+
+from basic_memory.ignore_utils import (
+    DEFAULT_IGNORE_PATTERNS,
+    compile_ignore_patterns,
+    should_ignore_path,
+)
 
 ARCHIVE_EXTENSIONS = {".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".tgz", ".tbz2"}
 MAX_PROJECT_ZIP_EXPANDED_BYTES = 100 * 1024 * 1024
@@ -154,16 +161,22 @@ def join_destination(destination: str, relative_path: str) -> str:
 def load_archive_root_ignore_patterns(
     archive: ZipFile,
     archive_entries: list[tuple[ZipInfo, str]],
-) -> set[str]:
-    """Load Basic Memory defaults plus archive-root .bmignore and .gitignore."""
-    patterns = set(DEFAULT_IGNORE_PATTERNS)
+) -> PathSpec[Any]:
+    """Load Basic Memory defaults plus archive-root ``.gitignore``/``.bmignore``.
+
+    Patterns are layered in authoritative (last-wins) gitignore order so a
+    root ``.bmignore`` can un-ignore a ``.gitignore`` rule, mirroring the
+    on-disk resolver: ``DEFAULT_IGNORE_PATTERNS`` (baseline) -> archive-root
+    ``.gitignore`` -> archive-root ``.bmignore`` (authoritative).
+    """
+    patterns: list[str] = list(DEFAULT_IGNORE_PATTERNS)
     by_relative_path = {
         relative_path: info
         for info, relative_path in archive_entries
         if relative_path in {".bmignore", ".gitignore"}
     }
 
-    for ignore_filename in (".bmignore", ".gitignore"):
+    for ignore_filename in (".gitignore", ".bmignore"):
         info = by_relative_path.get(ignore_filename)
         if info is None:
             continue
@@ -176,6 +189,6 @@ def load_archive_root_ignore_patterns(
         for line in content.splitlines():
             pattern = line.strip()
             if pattern and not pattern.startswith("#"):
-                patterns.add(pattern)
+                patterns.append(pattern)
 
-    return patterns
+    return compile_ignore_patterns(patterns)

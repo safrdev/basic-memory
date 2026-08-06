@@ -20,6 +20,7 @@ from watchfiles.main import Change, FileChange
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig, ConfigManager, WATCH_STATUS_JSON
 from basic_memory.ignore_utils import load_gitignore_patterns
+from basic_memory.index.filesystem import LocalFilesystemIgnorePatterns
 from basic_memory.index.local_runtime import LocalWatchEventIndexRuntimeFactory
 from basic_memory.index.local_watch import (
     LocalWatchEventIndexRequest,
@@ -110,7 +111,7 @@ class WatchService:
         self.state = WatchServiceState()
         self.status_path = app_config.data_dir_path / WATCH_STATUS_JSON
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ignore_patterns_cache: dict[Path, set[str]] = {}
+        self._ignore_patterns_cache: dict[Path, LocalFilesystemIgnorePatterns] = {}
         self._sorted_watch_filter_roots: tuple[Path, ...] | None = None
         self._event_index_runtime_factory = (
             event_index_runtime_factory
@@ -126,7 +127,7 @@ class WatchService:
         await asyncio.sleep(self.app_config.watch_project_reload_interval)
         stop_event.set()
 
-    def _get_ignore_patterns(self, project_path: Path) -> set[str]:
+    def _get_ignore_patterns(self, project_path: Path) -> LocalFilesystemIgnorePatterns:
         """Return cached ignore patterns for one project root."""
         if project_path not in self._ignore_patterns_cache:
             self._ignore_patterns_cache[project_path] = load_gitignore_patterns(project_path)

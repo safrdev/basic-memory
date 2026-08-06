@@ -1,8 +1,24 @@
-"""Utilities for handling .gitignore patterns and file filtering."""
+"""Resolve which paths Basic Memory ignores.
 
-import fnmatch
+Patterns are read from three sources and combined in authoritative
+(last-wins) gitignore order:
+
+  1. project ``.gitignore``   (baseline)
+  2. global  ``.bmignore``    (<data dir>/.bmignore)
+  3. project ``.bmignore``    (authoritative -- can un-ignore via ``!``)
+
+Matching uses :mod:`pathspec`'s ``GitIgnoreSpecPattern`` (git's actual
+gitignore semantics): ``!``-negation, ``**``, leading-``/`` anchoring and
+trailing-``/`` directory-only rules all behave correctly. Pattern order is
+load-bearing (later lines override earlier ones), so patterns are kept as an
+ordered list rather than a de-duplicated set.
+"""
+
 from pathlib import Path
-from typing import Set
+from typing import Any
+
+from pathspec import PathSpec
+from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
 
 from basic_memory.config import resolve_data_dir
 
@@ -18,7 +34,7 @@ IGNORED_PATH_REJECTION_DETAIL = (
 
 # Common directories and patterns to ignore by default
 # These are used as fallback if .bmignore doesn't exist
-DEFAULT_IGNORE_PATTERNS = {
+DEFAULT_IGNORE_PATTERNS = (
     # Hidden files (files starting with dot)
     ".*",
     # Basic Memory internal files
@@ -65,7 +81,7 @@ DEFAULT_IGNORE_PATTERNS = {
     "*.swp",
     "*.swo",
     "*~",
-}
+)
 
 
 def get_bmignore_path() -> Path:
@@ -153,11 +169,47 @@ desktop.ini
 """)
 
 
-def load_bmignore_patterns() -> Set[str]:
-    """Load patterns from .bmignore file.
+def _read_pattern_lines(path: Path) -> list[str]:
+    """Read non-empty, non-comment pattern lines from *path* in source order.
+
+    Order is preserved (not de-duplicated): gitignore negation is
+    last-match-wins, so source order is load-bearing. Returns ``[]`` when the
+    file is absent or unreadable so callers can layer it transparently.
+    """
+    if not path.exists():
+        return []
+    try:
+        lines: list[str] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    lines.append(line)
+        return lines
+    except OSError:  # pragma: no cover - unreadable ignore file degrades to defaults
+        return []
+
+
+def compile_ignore_patterns(patterns: list[str]) -> PathSpec[Any]:
+    """Compile ordered pattern lines into a gitignore :class:`PathSpec` (pathspec's
+    ``GitIgnoreSpecPattern`` -- git's actual gitignore semantics).
+    *patterns* MUST already be in precedence order (later entries win). The
+    list is passed through verbatim -- it is neither sorted nor de-duplicated,
+    since that would destroy the last-match-wins ordering that ``!``-negation
+    and authoritative layering depend on.
+    """
+    return PathSpec.from_lines(GitIgnoreSpecPattern, patterns)
+
+
+def load_bmignore_patterns() -> list[str]:
+    """Load pattern lines from the global ``.bmignore`` in source order.
+
+    The global file lives at ``<data dir>/.bmignore`` and is created with
+    :data:`DEFAULT_IGNORE_PATTERNS` on first run. Order is preserved because
+    gitignore negation is order-sensitive.
 
     Returns:
-        Set of patterns from .bmignore, or DEFAULT_IGNORE_PATTERNS if file doesn't exist
+        Ordered pattern lines, or the default patterns if the file is empty.
     """
     bmignore_path = get_bmignore_path()
 
@@ -165,147 +217,107 @@ def load_bmignore_patterns() -> Set[str]:
     if not bmignore_path.exists():
         create_default_bmignore()
 
-    patterns = set()
+    lines = _read_pattern_lines(bmignore_path)
+    if not lines:  # pragma: no cover - empty .bmignore degrades to defaults
+        return list(DEFAULT_IGNORE_PATTERNS)  # pragma: no cover
 
-    try:
-        with bmignore_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                # Skip empty lines and comments
-                if line and not line.startswith("#"):
-                    patterns.add(line)
-    except Exception:  # pragma: no cover
-        # If we can't read .bmignore, fall back to defaults
-        return set(DEFAULT_IGNORE_PATTERNS)  # pragma: no cover
-
-    # If no patterns were loaded, use defaults
-    if not patterns:  # pragma: no cover
-        return set(DEFAULT_IGNORE_PATTERNS)  # pragma: no cover
-
-    return patterns
+    return lines
 
 
-def load_gitignore_patterns(base_path: Path, use_gitignore: bool = True) -> Set[str]:
-    """Load gitignore patterns from .gitignore file and .bmignore.
+def load_gitignore_patterns(base_path: Path, use_gitignore: bool = True) -> PathSpec[Any]:
+    """Load and compile ignore patterns for *base_path*.
 
-    Combines patterns from:
-    1. <basic-memory data dir>/.bmignore (user's global ignore patterns, honors
-       BASIC_MEMORY_CONFIG_DIR)
-    2. {base_path}/.gitignore (project-specific patterns, if use_gitignore=True)
+    Patterns are layered in authoritative (last-wins) gitignore order so
+    that Basic Memory's own config gets the final word over git's:
+
+      1. ``base_path/.gitignore``   (baseline, unless ``use_gitignore`` is False)
+      2. global ``.bmignore``       (<data dir>/.bmignore)
+      3. ``base_path/.bmignore``    (authoritative -- can un-ignore via ``!``)
+
+    A project-local ``.bmignore`` is honored here even though only the global
+    one was read before, mirroring how ``.gitignore`` already works per project.
 
     Args:
-        base_path: The base directory to search for .gitignore file
-        use_gitignore: If False, only load patterns from .bmignore (default: True)
+        base_path: The project directory to resolve ``.gitignore`` and project
+            ``.bmignore`` relative to.
+        use_gitignore: If False, skip the ``.gitignore`` layer (still reads both
+            ``.bmignore`` layers). Default True.
 
     Returns:
-        Set of patterns to ignore
+        A compiled :class:`PathSpec` ready for :func:`should_ignore_path`.
     """
-    # Start with patterns from .bmignore
-    patterns = load_bmignore_patterns()
+    patterns: list[str] = []
 
+    # Layer 1 (baseline): project .gitignore -- git rules are the starting point.
     if use_gitignore:
-        gitignore_file = base_path / ".gitignore"
-        if gitignore_file.exists():
-            try:
-                with gitignore_file.open("r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        # Skip empty lines and comments
-                        if line and not line.startswith("#"):
-                            patterns.add(line)
-            except Exception:
-                # If we can't read .gitignore, just use default patterns
-                pass
+        patterns.extend(_read_pattern_lines(base_path / ".gitignore"))
 
-    return patterns
+    # Layer 2: global .bmignore holds the baseline BM defaults.
+    patterns.extend(load_bmignore_patterns())
+
+    # Layer 3 (authoritative): project .bmignore last so it wins on conflict
+    # and can `!`-un-ignore anything the earlier layers ignored.
+    patterns.extend(_read_pattern_lines(base_path / ".bmignore"))
+
+    return compile_ignore_patterns(patterns)
 
 
-def should_ignore_path(file_path: Path, base_path: Path, ignore_patterns: Set[str]) -> bool:
-    """Check if a file path should be ignored based on gitignore patterns.
+def should_ignore_path(file_path: Path, base_path: Path, ignore_patterns: PathSpec[Any]) -> bool:
+    """Return True if *file_path* is ignored by *ignore_patterns*.
+
+    The path is matched relative to *base_path* using POSIX separators, which
+    is what the gitignore matcher expects. It handles ``!``-negation, ``**``,
+    leading-``/`` anchoring and trailing-``/`` directory-only rules natively.
+    A path outside *base_path* is never ignored.
 
     Args:
-        file_path: The file path to check
-        base_path: The base directory for relative path calculation
-        ignore_patterns: Set of patterns to match against
+        file_path: The file path to check.
+        base_path: The base directory for relative path calculation.
+        ignore_patterns: A compiled :class:`PathSpec` (from
+            :func:`load_gitignore_patterns`).
 
     Returns:
-        True if the path should be ignored, False otherwise
+        True if the path should be ignored, False otherwise.
     """
-    # Get the relative path from base
     try:
         relative_path = file_path.relative_to(base_path)
-        relative_str = str(relative_path)
-        relative_posix = relative_path.as_posix()  # Use forward slashes for matching
-
-        # Check each pattern
-        for pattern in ignore_patterns:
-            # Handle patterns starting with / (root relative)
-            if pattern.startswith("/"):
-                root_pattern = pattern[1:]  # Remove leading /
-
-                # For directory patterns ending with /
-                if root_pattern.endswith("/"):
-                    dir_name = root_pattern[:-1]  # Remove trailing /
-                    # Check if the first part of the path matches the directory name
-                    if len(relative_path.parts) > 0 and relative_path.parts[0] == dir_name:
-                        return True
-                else:
-                    # Regular root-relative pattern
-                    if fnmatch.fnmatch(relative_posix, root_pattern):
-                        return True
-                continue
-
-            # Handle directory patterns (ending with /)
-            if pattern.endswith("/"):
-                dir_name = pattern[:-1]  # Remove trailing /
-                # Check if any path part matches the directory name
-                if dir_name in relative_path.parts:
-                    return True
-                continue
-
-            # Direct name match (e.g., ".git", "node_modules")
-            if pattern in relative_path.parts:
-                return True
-
-            # Check if any individual path part matches the glob pattern
-            # This handles cases like ".*" matching ".hidden.md" in "concept/.hidden.md"
-            for part in relative_path.parts:
-                if fnmatch.fnmatch(part, pattern):
-                    return True
-
-            # Glob pattern match on full path
-            if fnmatch.fnmatch(relative_posix, pattern) or fnmatch.fnmatch(relative_str, pattern):
-                return True  # pragma: no cover
-
-        return False
     except ValueError:
-        # If we can't get relative path, don't ignore
+        # Path is not under base_path; leave it alone rather than guess.
         return False
+
+    # The gitignore matcher expects forward-slash relative paths.
+    return ignore_patterns.match_file(relative_path.as_posix())
 
 
 def filter_files(
-    files: list[Path], base_path: Path, ignore_patterns: Set[str] | None = None
+    files: list[Path], base_path: Path, ignore_patterns: PathSpec[Any] | None = None
 ) -> tuple[list[Path], int]:
-    """Filter a list of files based on gitignore patterns.
+    """Filter a list of files based on ignore patterns.
+
+    Uses gitignore semantics: negation, nested paths, and
+    directory-only rules all work. When *ignore_patterns* is None the patterns
+    are loaded once (via :func:`load_gitignore_patterns`) and reused across
+    every file, so a single scan/watch does not recompile per file.
 
     Args:
-        files: List of file paths to filter
-        base_path: The base directory for relative path calculation
-        ignore_patterns: Set of patterns to ignore. If None, loads from .gitignore
+        files: List of file paths to filter.
+        base_path: The base directory for relative path calculation.
+        ignore_patterns: Optional compiled :class:`PathSpec`. If None, loaded
+            from ``.gitignore``/``.bmignore`` in *base_path*.
 
     Returns:
-        Tuple of (filtered_files, ignored_count)
+        Tuple of (kept files, ignored count).
     """
     if ignore_patterns is None:
         ignore_patterns = load_gitignore_patterns(base_path)
 
-    filtered_files = []
+    kept_files: list[Path] = []
     ignored_count = 0
 
     for file_path in files:
         if should_ignore_path(file_path, base_path, ignore_patterns):
             ignored_count += 1
         else:
-            filtered_files.append(file_path)
+            kept_files.append(file_path)
 
-    return filtered_files, ignored_count
+    return kept_files, ignored_count

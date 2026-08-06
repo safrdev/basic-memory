@@ -6,7 +6,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from pathspec import PathSpec
 from watchfiles import Change
 from watchfiles.main import FileChange
 
@@ -19,7 +21,7 @@ from basic_memory.runtime.storage_project_resolution import storage_object_key_f
 LOCAL_FILESYSTEM_BUCKET_NAME: StorageBucketName = "local-filesystem"
 LOCAL_FILESYSTEM_CREATED_EVENT = "OBJECT_CREATED_PUT"
 LOCAL_FILTERED_FILE_SUFFIXES = (".tmp", ".swp", "~")
-type LocalFilesystemIgnorePatterns = set[str]
+type LocalFilesystemIgnorePatterns = PathSpec[Any]
 
 
 @dataclass(frozen=True, slots=True)
