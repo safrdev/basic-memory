@@ -10,22 +10,10 @@
 ![](https://badge.mcpx.dev?type=dev 'MCP Dev')
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/basicmachines-co/basic-memory)
 
-## Skip the install — try Basic Memory in the cloud
-
-Claude, Codex, or Cursor connected in 30 seconds. No Python, no JSON, no
-terminal. **$15.00/mo locked in for life** (12.50/mo yearly pricing). 7-day free
-trial — cancel any time before day 7 if it's not for you. Beta pricing —
-sign up now and your rate never goes up. OSS users: code `BMFOSS` takes
-another 20% off for 3 months.
-
-[Start free trial →](https://basicmemory.com?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=banner)
-
-### Basic Memory Teams is now available!
-
-Give your team a single, shared cloud workspace. Knowledge isn't confined to one person — anything a teammate writes is immediately available to everyone else and to their AI assistants. 
-Edit a note together in real time, hand work off between humans and agents, and build one connected knowledge base instead of scattered copies. Same pricing - start with one user and add more as needed. 
-
----
+> **Custom fork build.** This is a customized distribution of Basic Memory
+> maintained on top of upstream `main` — not the upstream PyPI package. To
+> install it or replace a globally-installed `bm` with this build, see
+> **[INSTALL.md](INSTALL.md)**.
 
 # Basic Memory
 
