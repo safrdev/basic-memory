@@ -104,6 +104,7 @@ class WatchService:
         quiet: bool = False,
         event_index_runtime_factory: WatchEventIndexRuntimeFactory | None = None,
         constrained_project: str | None = None,
+        excluded_projects: Sequence[str] | None = None,
     ) -> None:
         self.app_config = app_config
         self.project_repository = project_repository
@@ -120,6 +121,9 @@ class WatchService:
             )
         )
         self.constrained_project = constrained_project
+        # Projects owned by an external watcher (e.g. `bm watch`): excluded so the
+        # server never double-watches a project an external process holds.
+        self.excluded_projects = set(excluded_projects) if excluded_projects else set()
         self.console = Console(quiet=quiet)
 
     async def _schedule_restart(self, stop_event: asyncio.Event) -> None:
@@ -177,6 +181,12 @@ class WatchService:
 
         if self.constrained_project:
             projects = [project for project in projects if project.name == self.constrained_project]
+
+        if self.excluded_projects:
+            projects = [
+                project for project in projects if project.name not in self.excluded_projects
+            ]
+            logger.debug(f"Excluding externally-watched projects: {sorted(self.excluded_projects)}")
 
         skipped = [
             project.name

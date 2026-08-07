@@ -2,16 +2,16 @@
 
 ### Requirement: `bm watch` runs the watcher for one project
 
-A `bm watch` CLI command SHALL instantiate the existing `WatchService` for a single named project and run it in the foreground until stopped. The command SHALL pass the project name as `WatchService`'s `constrained_project` so only that project is watched. The `WatchService` class itself SHALL NOT be modified.
+A `bm watch` CLI command SHALL instantiate the existing `WatchService` for a single named project and run it in the foreground until stopped. The command SHALL pass the project name as `WatchService`'s `constrained_project` so only that project is watched. `WatchService` gains only an additive, backward-compatible `excluded_projects` filter (default none) so the MCP server can defer per-project to an external watcher; callers that omit it (including `bm watch`) observe no behavior change.
 
 #### Scenario: Watch a named project
 - **WHEN** `bm watch --project liberator` is run
 - **THEN** a `WatchService` is constructed with `constrained_project="liberator"` and its `run()` is awaited in the foreground
 - **AND** only the `liberator` project's file changes are indexed
 
-#### Scenario: WatchService source is unchanged
+#### Scenario: WatchService change is additive only
 - **WHEN** the change is applied
-- **THEN** `src/basic_memory/index/watch_service.py` has no modifications
+- **THEN** `src/basic_memory/index/watch_service.py` gains only an optional `excluded_projects: Sequence[str] | None = None` constructor parameter (and the corresponding filter in `_select_projects_to_watch`), defaulted so all existing callers and behavior are unchanged
 
 ### Requirement: `--debounce` overrides debounce per instance
 

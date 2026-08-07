@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from filelock import FileLock, Timeout
 
 from loguru import logger
 
@@ -182,6 +183,24 @@ async def reconcile_projects_with_config(app_config: BasicMemoryConfig):
 _initial_index_tasks: set[asyncio.Task[None]] = set()
 
 
+def _watch_lock_held(app_config: BasicMemoryConfig, project: str) -> bool:
+    """Return whether an external process holds ``project``'s watch lock.
+
+    The lock path/format mirrors ``cli/commands/watch.py:watch_lock_path`` — the
+    cross-process contract. The OS advisory lock (not the lock file's content)
+    is the source of truth: it is released by the kernel on process death, so a
+    held lock implies a live holder. ``timeout=0`` acquires immediately or fails.
+    """
+    lock_path = app_config.data_dir_path / f".watch-{project}.lock"
+    probe = FileLock(str(lock_path), timeout=0)
+    try:
+        probe.acquire()
+    except Timeout:
+        return True
+    probe.release()
+    return False
+
+
 async def initialize_file_indexing(
     app_config: BasicMemoryConfig,
     quiet: bool = True,
@@ -234,16 +253,6 @@ async def initialize_file_indexing(
     )
     project_index_runtime_factory = LocalProjectIndexRuntimeFactory(
         read_cache=read_cache,
-    )
-
-    # Initialize watch service
-    watch_service = WatchService(
-        app_config=app_config,
-        project_repository=project_repository,
-        session_maker=session_maker,
-        quiet=quiet,
-        event_index_runtime_factory=event_index_runtime_factory,
-        constrained_project=constrained_project,
     )
 
     # Get active projects
@@ -304,11 +313,36 @@ async def initialize_file_indexing(
 
     # Don't await the tasks - let them run in background while we continue
 
-    # Then start the watch service in the background
-    if constrained_project:
-        logger.info(f"Starting watch service constrained to project: {constrained_project}")
-    else:
-        logger.info("Starting watch service for all projects")
+    # Defer to an external `bm watch` that already holds a project's watch lock,
+    # so the server never double-watches a project an external process owns. The
+    # lock path/format mirrors cli/commands/watch.py:watch_lock_path. Projects
+    # held by an external watcher are passed to WatchService as excluded_projects
+    # (per-project deferral: the server still watches every other project). When
+    # *every* project is externally held there is nothing left to watch, so skip
+    # the long-running watcher entirely. Initial background indexing above has
+    # already run for all projects regardless.
+    externally_watched = [
+        project.name for project in active_projects if _watch_lock_held(app_config, project.name)
+    ]
+    if externally_watched:
+        logger.info(f"External bm watch holds lock(s) for: {externally_watched}; deferring those.")
+
+    # Initialize watch service with the externally-held projects excluded.
+    watch_service = WatchService(
+        app_config=app_config,
+        project_repository=project_repository,
+        session_maker=session_maker,
+        quiet=quiet,
+        event_index_runtime_factory=event_index_runtime_factory,
+        constrained_project=constrained_project,
+        excluded_projects=externally_watched or None,
+    )
+
+    if externally_watched and all(
+        project.name in externally_watched for project in active_projects
+    ):
+        logger.info("All active projects are externally watched; skipping in-process watcher.")
+        return None
 
     # run the watch service
     await watch_service.run()
