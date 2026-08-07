@@ -16,6 +16,7 @@ from sqlalchemy.engine import Row
 
 from basic_memory.models.knowledge import Entity, Observation, Relation
 from basic_memory.repository.repository import Repository
+from basic_memory.utils import generate_permalink
 
 type EntityMetadata = dict[str, Any] | None
 
@@ -193,6 +194,47 @@ class EntityRepository(Repository[Entity]):
             load_relations=load_relations,
             lock_for_update=lock_for_update,
         )
+
+    async def find_identifier_candidates(
+        self, session: AsyncSession, permalink_suffix: str
+    ) -> Sequence[Entity]:
+        """Return entities matching a short identifier by permalink-suffix or normalized title.
+
+        Conservative fuzzy resolution helper, called only after the exact resolution steps
+        (exact permalink, exact title, file path) have all failed. Matches entities whose:
+
+        * permalink ends with ``/<permalink_suffix>`` -- the slug suffix of a path-qualified
+          permalink (e.g. ``docs/specs/test-atomic-write`` matches the suffix ``test-atomic-write``)
+        * title slugifies to ``permalink_suffix`` -- a casing/punctuation variant of the title
+          (e.g. title ``Test Atomic Write`` matches the suffix ``test-atomic-write``)
+
+        Returns lightweight rows (id, permalink, title, file_path) with no eager-loaded
+        relations; the resolver re-fetches the unique winner with the caller's requested
+        relation loading. Fetching all lightweight rows and slugifying titles in Python keeps
+        the comparison backend-identical (SQLite and Postgres) without a stored normalized
+        column -- mirroring ``resolve_project_link_texts``, which resolves links the same way.
+
+        The normalized-title comparison uses :func:`generate_permalink` -- the canonical slugifier
+        that produces stored permalinks -- so case, slug, and punctuation variants compare equal
+        without introducing a divergent third normalizer.
+        """
+        if not permalink_suffix:
+            return []
+
+        suffix = f"/{permalink_suffix}"
+        query = self.select().options(
+            load_only(Entity.id, Entity.permalink, Entity.title, Entity.file_path)
+        )
+        result = await self.execute_query(session, query, use_query_options=False)
+        candidates: list[Entity] = []
+        for entity in result.scalars().all():
+            permalink_match = bool(entity.permalink) and entity.permalink.endswith(suffix)
+            title_match = (
+                bool(entity.title) and generate_permalink(entity.title) == permalink_suffix
+            )
+            if permalink_match or title_match:
+                candidates.append(entity)
+        return candidates
 
     # -------------------------------------------------------------------------
     # Lightweight methods for permalink resolution (no eager loading)

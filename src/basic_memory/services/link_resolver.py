@@ -87,13 +87,17 @@ def normalize_link_text(link_text: str) -> tuple[str, str | None]:
 
 class LinkResolver:
     """Service for resolving markdown links to permalinks.
-
-    Uses a combination of exact matching and search-based resolution:
+    Uses a combination of exact matching, conservative fuzzy resolution, and search-based
+    resolution:
     1. Try exact permalink match (fastest)
     2. Try exact title match
     3. Try exact file path match
     4. Try file path with .md extension (for folder/title patterns)
-    5. Fall back to search for fuzzy matching
+    5. Conservative fuzzy resolution: a short title resolves to its *unique* intended entity
+       (permalink ends with ``/<slug>`` or normalized title matches). Ambiguity refuses with
+       the candidate list and never mutates; zero candidates fall through. Runs only after the
+       exact steps so exact matches keep their current behavior.
+    6. Fall back to search for probabilistic fuzzy matching (non-strict only)
 
     When ``strict`` is set (the destructive edit/move paths) and a title matches more than one
     note, resolution raises ``AmbiguousIdentifierError`` instead of guessing — the caller must pass
@@ -483,11 +487,24 @@ class LinkResolver:
                 [(entity.permalink, entity.file_path) for entity in ambiguous_title_candidates],
             )
 
-        # In strict mode, don't try fuzzy search - return None if no exact match found
+        # 5. Conservative fuzzy resolution (uniqueness-gated). After every exact step fails,
+        #    resolve a short title to its single intended entity, or refuse (listing candidates)
+        #    on ambiguity. The cardinal invariant -- never silently edit the wrong entity --
+        #    holds in strict (destructive) and non-strict (read) modes alike. See design D1-D5.
+        fuzzy_entity = await self._resolve_conservative_fuzzy(
+            session=session,
+            entity_repository=entity_repository,
+            link_text=clean_text,
+            load_relations=load_relations,
+        )
+        if fuzzy_entity is not None:
+            return fuzzy_entity
+
+        # In strict mode, don't try probabilistic search - return None if no exact match found
         if strict:
             return None
 
-        # 5. Fall back to search for fuzzy matching (only if not in strict mode)
+        # 6. Fall back to search for fuzzy matching (only if not in strict mode)
         if use_search and "*" not in clean_text:
             results = await search_service.search(
                 query=SearchQuery(text=clean_text, entity_types=[SearchItemType.ENTITY]),
@@ -511,6 +528,56 @@ class LinkResolver:
 
         # if we couldn't find anything then return None
         return None
+
+    async def _resolve_conservative_fuzzy(
+        self,
+        *,
+        session: AsyncSession,
+        entity_repository: EntityRepository,
+        link_text: str,
+        load_relations: bool,
+    ) -> Optional[Entity]:
+        """Resolve a short title to a unique entity after the exact steps fail (design D1-D5).
+
+        Finds entities whose permalink ends with ``/<slug>`` or whose title slugifies to
+        ``<slug>`` via :meth:`EntityRepository.find_identifier_candidates`.
+
+        * Exactly one candidate -> resolve to it, so an edit targets the existing entity instead
+          of orphan-duplicating.
+        * More than one candidate -> raise :class:`AmbiguousIdentifierError` listing the
+          candidates. This is the cardinal invariant -- ambiguity is safe-fail in every mode and
+          mandatory for the destructive (strict) edit/move paths.
+        * Zero candidates -> return None so the caller keeps its current behavior (strict: None;
+          non-strict: probabilistic search fallback or create).
+
+        ``slug`` uses :func:`generate_permalink`, the canonical slugifier that produces stored
+        permalinks, so ``Test Atomic Write``, ``test_atomic_write``, and a permalink suffix
+        ``test-atomic-write`` all compare equal. ``normalize_link_text`` only lowercases and
+        cannot collapse spaces/underscores to hyphens, so it is insufficient for this comparison.
+        """
+        slug = generate_permalink(link_text)
+        candidates = await entity_repository.find_identifier_candidates(session, slug)
+        if not candidates:
+            return None
+
+        if len(candidates) == 1:
+            winner = candidates[0]
+            logger.debug(
+                f"Conservative fuzzy match: '{link_text}' -> {winner.permalink} (unique candidate)"
+            )
+            # Permalink is NOT NULL in practice; narrow the Optional type for the re-fetch.
+            if winner.permalink is None:  # pragma: no cover
+                return None
+            # Re-fetch with the caller's requested relation loading, mirroring the search fallback.
+            return await entity_repository.get_by_permalink(
+                session, winner.permalink, load_relations=load_relations
+            )
+
+        # Cardinal invariant: never silently guess among multiple candidates (design D3).
+        raise AmbiguousIdentifierError(
+            link_text,
+            [(entity.permalink, entity.file_path) for entity in candidates],
+        )
 
     def _include_project_permalinks(self) -> bool:
         """Return True when permalinks should include the project slug."""

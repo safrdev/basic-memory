@@ -662,6 +662,82 @@ async def test_get_distinct_directories(entity_repository: EntityRepository, ses
 
 
 @pytest.mark.asyncio
+async def test_find_identifier_candidates_permalink_suffix_and_normalized_title(
+    entity_repository: EntityRepository, session_maker
+):
+    """Conservative fuzzy candidate lookup matches permalink-suffix and normalized title.
+
+    A short identifier slug must match entities whose permalink ends with ``/<slug>`` and those
+    whose title slugifies to ``/<slug>`` -- the two signals combined (design D2). The comparison
+    uses the canonical generate_permalink slugifier so case/slug variants compare equal, and is
+    backend-identical because it runs in Python over lightweight rows.
+    """
+    async with db.scoped_session(session_maker) as session:
+        entities = [
+            # Permalink-suffix match: ends with /test-note
+            Entity(
+                project_id=entity_repository.project_id,
+                title="Test Note",
+                note_type="note",
+                permalink="docs/specs/test-note",
+                file_path="docs/specs/Test Note.md",
+                content_type="text/markdown",
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            ),
+            # Second permalink-suffix match -> makes "test-note" ambiguous
+            Entity(
+                project_id=entity_repository.project_id,
+                title="Other Test Note",
+                note_type="note",
+                permalink="notes/test-note",
+                file_path="notes/test-note.md",
+                content_type="text/markdown",
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            ),
+            # Normalized-title-only match: title slugifies to "only-title", permalink does not
+            Entity(
+                project_id=entity_repository.project_id,
+                title="Only Title",
+                note_type="note",
+                permalink="random/place",
+                file_path="random/place.md",
+                content_type="text/markdown",
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            ),
+        ]
+        session.add_all(entities)
+        await session.flush()
+
+    async with db.scoped_session(session_maker) as session:
+        # Permalink-suffix is ambiguous here: two permalinks end with /test-note.
+        found = await entity_repository.find_identifier_candidates(session, "test-note")
+        permalinks = sorted(e.permalink for e in found)
+        assert permalinks == ["docs/specs/test-note", "notes/test-note"]
+
+        # Normalized-title match with no permalink-suffix collision: single candidate.
+        found = await entity_repository.find_identifier_candidates(session, "only-title")
+        assert len(found) == 1
+        assert found[0].title == "Only Title"
+
+        # Case/slug variants all normalize to the same key as the stored title.
+        for variant in ["Only Title", "only_title", "only-title", "ONLY TITLE"]:
+            slug = generate_permalink(variant)
+            found = await entity_repository.find_identifier_candidates(session, slug)
+            assert len(found) == 1, f"variant {variant!r} should match the title-slug"
+            assert found[0].title == "Only Title"
+
+        # No match -> empty (create fallback path).
+        found = await entity_repository.find_identifier_candidates(session, "brand-new")
+        assert found == []
+
+        # Empty suffix is a no-op (never matches everything).
+        assert await entity_repository.find_identifier_candidates(session, "") == []
+
+
+@pytest.mark.asyncio
 async def test_get_distinct_directories_empty_db(
     entity_repository: EntityRepository, session_maker
 ):

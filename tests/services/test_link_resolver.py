@@ -512,10 +512,11 @@ async def test_exact_match_types_in_strict_mode(link_resolver, test_entities, pr
 async def test_fuzzy_matching_blocked_in_strict_mode(link_resolver, test_entities):
     """Test that various fuzzy matching scenarios are blocked in strict mode."""
 
-    # Partial matches that would work in normal mode
+    # Partial/probabilistic matches that would only resolve via search are blocked in strict
+    # mode. A unique permalink-suffix like "auth-service" now resolves via conservative fuzzy
+    # resolution (see test_conservative_fuzzy_resolves_unique_permalink_suffix) and is NOT here.
     fuzzy_queries = [
         "Auth Serv",  # Partial title
-        "auth-service",  # Lowercase permalink variation
         "Core",  # Single word from title
         "Service",  # Common word
         "Serv",  # Partial word
@@ -525,6 +526,168 @@ async def test_fuzzy_matching_blocked_in_strict_mode(link_resolver, test_entitie
         # Should NOT work in strict mode
         strict_result = await link_resolver.resolve_link(query, strict=True)
         assert strict_result is None, f"Query '{query}' should return None in strict mode"
+
+
+@pytest.mark.asyncio
+async def test_conservative_fuzzy_resolves_unique_permalink_suffix(
+    link_resolver, test_entities, project_prefix
+):
+    """A short title that is the unique permalink suffix edits instead of orphan-duplicating.
+
+    This is the proposal's acceptance bar: an edit targeting "auth-service" must hit the existing
+    Auth Service entity. The conservative step resolves a unique candidate in strict (edit) and
+    non-strict (read) modes alike, so the create-vs-edit decision no longer orphan-duplicates.
+    """
+    expected = f"{project_prefix}/components/auth-service"
+
+    # Strict (destructive) path -- the edit_note / move_note contract.
+    result = await link_resolver.resolve_link("auth-service", strict=True)
+    assert result is not None
+    assert result.permalink == expected
+
+    # Non-strict (read) path resolves the same unique candidate.
+    result = await link_resolver.resolve_link("auth-service", strict=False)
+    assert result is not None
+    assert result.permalink == expected
+
+    # resolve_entity is the actual edit-note entrypoint; it must resolve too.
+    result = await link_resolver.resolve_entity("auth-service", strict=True)
+    assert result is not None
+    assert result.permalink == expected
+
+
+@pytest.mark.asyncio
+async def test_conservative_fuzzy_ambiguous_refuses_in_both_modes(
+    entity_repository, session_maker, link_resolver
+):
+    """An ambiguous short title lists candidates and never mutates (design D3).
+
+    Two permalinks end with "/x"; resolving "x" must refuse -- the cardinal invariant holds
+    unconditionally, in strict (edit) and non-strict (read) modes. Ambiguity is safe-fail, never
+    a guess.
+    """
+    from basic_memory.services.exceptions import AmbiguousIdentifierError
+
+    now = datetime.now(timezone.utc)
+    async with db.scoped_session(session_maker) as session:
+        for permalink, file_path, title in [
+            ("a/specs/x", "a/specs/x.md", "X Note A"),
+            ("b/notes/x", "b/notes/x.md", "X Note B"),
+        ]:
+            await entity_repository.add(
+                session,
+                EntityModel(
+                    title=title,
+                    note_type="note",
+                    content_type="text/markdown",
+                    file_path=file_path,
+                    permalink=permalink,
+                    created_at=now,
+                    updated_at=now,
+                    project_id=entity_repository.project_id,
+                ),
+            )
+
+    # Strict (destructive) path refuses and names both candidates.
+    with pytest.raises(AmbiguousIdentifierError) as exc_info:
+        await link_resolver.resolve_link("x", strict=True)
+    assert len(exc_info.value.candidates) == 2
+    candidate_permalinks = {permalink for permalink, _ in exc_info.value.candidates}
+    assert candidate_permalinks == {"a/specs/x", "b/notes/x"}
+
+    # Non-strict (read) path also refuses -- the invariant is unconditional (design D3).
+    with pytest.raises(AmbiguousIdentifierError):
+        await link_resolver.resolve_link("x", strict=False)
+
+
+@pytest.mark.asyncio
+async def test_conservative_fuzzy_no_match_falls_back(link_resolver):
+    """Zero candidates preserves the current behavior: strict returns None so the caller creates."""
+    # Strict: no exact match and no unique fuzzy candidate -> None (edit-note will create new).
+    assert await link_resolver.resolve_link("brand-new-note", strict=True) is None
+    # Non-strict: nothing matches exact or conservative fuzzy, and search finds nothing.
+    assert await link_resolver.resolve_link("brand-new-note", strict=False) is None
+
+
+@pytest.mark.asyncio
+async def test_conservative_fuzzy_exact_permalink_beats_suffix_ambiguity(
+    entity_repository, session_maker, link_resolver
+):
+    """An exact permalink still wins even when the slug portion is ambiguous (exact > fuzzy).
+
+    Two entities share the "/alpha" permalink suffix, but a full, exact permalink must resolve
+    precisely (step 1) rather than hitting the conservative fuzzy step. The bare ambiguous slug
+    still refuses.
+    """
+    from basic_memory.services.exceptions import AmbiguousIdentifierError
+
+    now = datetime.now(timezone.utc)
+    async with db.scoped_session(session_maker) as session:
+        for permalink, file_path in [
+            ("docs/alpha", "docs/alpha.md"),
+            ("beta/alpha", "beta/alpha.md"),
+        ]:
+            await entity_repository.add(
+                session,
+                EntityModel(
+                    title="Alpha",
+                    note_type="note",
+                    content_type="text/markdown",
+                    file_path=file_path,
+                    permalink=permalink,
+                    created_at=now,
+                    updated_at=now,
+                    project_id=entity_repository.project_id,
+                ),
+            )
+
+    # The full permalink resolves exactly even though the slug is shared.
+    result = await link_resolver.resolve_link("docs/alpha", strict=True)
+    assert result is not None
+    assert result.permalink == "docs/alpha"
+
+    # The bare slug "alpha" is ambiguous (two permalinks end with /alpha) and refuses.
+    with pytest.raises(AmbiguousIdentifierError):
+        await link_resolver.resolve_link("alpha", strict=True)
+
+
+@pytest.mark.asyncio
+async def test_conservative_fuzzy_normalization_variants(
+    entity_repository, session_maker, link_resolver
+):
+    """Case/slug/punctuation variants normalize to one key and resolve to the same entity.
+
+    "Test Atomic Write", "test_atomic_write", and the permalink suffix "test-atomic-write" must
+    compare equal via the canonical generate_permalink slugifier.
+    """
+    now = datetime.now(timezone.utc)
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(
+            session,
+            EntityModel(
+                title="Test Atomic Write",
+                note_type="note",
+                content_type="text/markdown",
+                file_path="docs/specs/test-atomic-write.md",
+                permalink="docs/specs/test-atomic-write",
+                created_at=now,
+                updated_at=now,
+                project_id=entity_repository.project_id,
+            ),
+        )
+
+    expected = "docs/specs/test-atomic-write"
+
+    # Exact title still resolves first.
+    result = await link_resolver.resolve_link("Test Atomic Write", strict=True)
+    assert result.permalink == expected
+
+    # Slug and underscore variants reach the unique entity via conservative fuzzy.
+    result = await link_resolver.resolve_link("test-atomic-write", strict=True)
+    assert result.permalink == expected
+
+    result = await link_resolver.resolve_link("test_atomic_write", strict=True)
+    assert result.permalink == expected
 
 
 @pytest.mark.asyncio
