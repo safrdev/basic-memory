@@ -1132,7 +1132,7 @@ def search_notes(
     ] = None,
     tags: Annotated[
         Optional[List[str]],
-        typer.Option("--tag", help="Filter by frontmatter tag (repeatable)"),
+        typer.Option("--tag", help="Filter by tag, entity or observation (repeatable)"),
     ] = None,
     status: Annotated[
         Optional[str],

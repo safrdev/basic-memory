@@ -770,10 +770,24 @@ class PostgresSearchRepository(SearchRepositoryBase):
                         params[like_param] = f'%"{val}"%'
                         like_param_single = f"{base_param}_{j}_like_single"
                         params[like_param_single] = f"%'{val}'%"
+                        # A tag filter spans both levels: an entity matches when the
+                        # tag lives in its frontmatter OR is carried inline on an
+                        # observation. Gated on path ["tags"] so a generic
+                        # `contains` filter on another metadata array does not
+                        # match observation tags.
+                        observation_tag_clause = (
+                            " OR EXISTS ("
+                            "SELECT 1 FROM observation "
+                            "WHERE observation.entity_id = entity.id "
+                            f"AND observation.tags::jsonb @> CAST(:{tag_param} AS jsonb))"
+                            if filt.path_parts == ["tags"]
+                            else ""
+                        )
                         tag_conditions.append(
                             f"({json_expr} @> CAST(:{tag_param} AS jsonb) "
                             f"OR {text_expr} LIKE :{like_param} "
-                            f"OR {text_expr} LIKE :{like_param_single})"
+                            f"OR {text_expr} LIKE :{like_param_single}"
+                            f"{observation_tag_clause})"
                         )
                     conditions.append(" AND ".join(tag_conditions))
                     continue

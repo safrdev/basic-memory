@@ -839,11 +839,31 @@ class SQLiteSearchRepository(SearchRepositoryBase):
                             if use_tags_column
                             else f"json_each(entity.entity_metadata, :{path_param})"
                         )
+                        # A tag filter spans both levels: an entity matches when
+                        # the tag lives in its frontmatter (entity.tags_json, when
+                        # the migration-added computed column exists, else
+                        # entity_metadata) OR is carried inline on any of its
+                        # observations (observation.tags). Gated on path ["tags"]
+                        # so a generic `contains` filter on another metadata array
+                        # does not match observation tags — matching the Postgres
+                        # gate. json_each(observation.tags) is NULL-safe: it yields
+                        # no rows when the column is NULL or an empty list.
+                        observation_tag_clause = (
+                            " OR EXISTS ("
+                            "SELECT 1 FROM observation "
+                            "WHERE observation.entity_id = entity.id "
+                            "AND EXISTS ("
+                            "SELECT 1 FROM json_each(observation.tags) "
+                            f"WHERE value = :{value_param}))"
+                            if filt.path_parts == ["tags"]
+                            else ""
+                        )
                         tag_conditions.append(
                             "("
                             f"EXISTS (SELECT 1 FROM {json_each_expr} WHERE value = :{value_param}) "
                             f"OR {extract_expr} LIKE :{like_param} "
                             f"OR {extract_expr} LIKE :{like_param_single}"
+                            f"{observation_tag_clause}"
                             ")"
                         )
                     conditions.append(" AND ".join(tag_conditions))
