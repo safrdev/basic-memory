@@ -12,7 +12,7 @@ from typing import override, Any
 
 from pathspec import PathSpec
 from pathspec.patterns.gitignore.spec import GitIgnoreSpecPattern
-from sqlalchemy import Select
+from sqlalchemy import Select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
@@ -2912,3 +2912,192 @@ async def test_repository_indexed_file_stat_source_loads_indexed_rows(
         size=42,
         checksum="known-checksum",
     )
+
+
+async def test_local_project_index_incremental_reindex_removes_deleted_note_cascade_and_search_rows(
+    test_project: Project,
+    project_config,
+    entity_repository,
+    session_maker: async_sessionmaker[AsyncSession],
+    config_manager,
+    monkeypatch,
+) -> None:
+    """Regression (Customization 4): an incremental reindex (no --full) MUST
+    remove the entity, its observations, its outgoing relations, AND its
+    search-index rows for a markdown file confirmed deleted from disk.
+
+    The entity-type search_index row is the reported 'still searchable' symptom,
+    so this test queries search_index directly by entity_id rather than relying
+    on the entity row alone. The doomed note also carries an observation and an
+    outgoing relation so the full delete cascade is exercised in one scenario."""
+    del config_manager
+
+    keeper_path = project_config.home / "keeper.md"
+    doomed_path = project_config.home / "doomed.md"
+    keeper_path.write_text(
+        """---
+title: Keeper
+type: note
+---
+# Keeper
+""",
+        encoding="utf-8",
+    )
+    doomed_path.write_text(
+        """---
+title: Doomed
+type: note
+---
+# Doomed
+
+- [tech] an observation that should vanish with the note
+
+- relates_to [[Keeper]]
+""",
+        encoding="utf-8",
+    )
+
+    # Index both notes first (full pass establishes the baseline rows).
+    first = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        force_full=True,
+    )
+    assert first.enqueued_files == 2
+
+    async with db.scoped_session(session_maker) as session:
+        keeper_before = await entity_repository.get_by_file_path(session, "keeper.md")
+        doomed_before = await entity_repository.get_by_file_path(session, "doomed.md")
+        assert keeper_before is not None
+        assert doomed_before is not None
+        keeper_id = keeper_before.id
+        doomed_id = doomed_before.id
+        # The doomed note has an observation and an outgoing relation to Keeper.
+        assert len(doomed_before.observations) == 1
+        assert len(doomed_before.outgoing_relations) == 1
+        assert doomed_before.outgoing_relations[0].to_id == keeper_id
+
+        # The entity-type search_index row must exist before we can prove it is gone.
+        doomed_search_count_before = await session.execute(
+            text("SELECT COUNT(*) FROM search_index WHERE project_id = :pid AND entity_id = :eid"),
+            {"pid": test_project.id, "eid": doomed_id},
+        )
+        assert doomed_search_count_before.scalar_one() >= 1
+
+    # Delete only the doomed file from disk, then run an INCREMENTAL reindex
+    # (no force_full). Keeper stays on disk and must survive untouched.
+    doomed_path.unlink()
+
+    second = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+
+    assert second.deleted_files == 1
+    assert second.enqueued_files == 0
+
+    async with db.scoped_session(session_maker) as session:
+        deleted_entity = await session.get(Entity, doomed_id)
+        survivor_entity = await session.get(Entity, keeper_id)
+        # Observations + outgoing relations cascade away with the doomed entity row.
+        observation_count = await session.execute(
+            text("SELECT COUNT(*) FROM observation WHERE project_id = :pid AND entity_id = :eid"),
+            {"pid": test_project.id, "eid": doomed_id},
+        )
+        outgoing_relation_count = await session.execute(
+            text("SELECT COUNT(*) FROM relation WHERE project_id = :pid AND from_id = :eid"),
+            {"pid": test_project.id, "eid": doomed_id},
+        )
+        doomed_search_count_after = await session.execute(
+            text("SELECT COUNT(*) FROM search_index WHERE project_id = :pid AND entity_id = :eid"),
+            {"pid": test_project.id, "eid": doomed_id},
+        )
+
+    assert deleted_entity is None
+    assert observation_count.scalar_one() == 0
+    assert outgoing_relation_count.scalar_one() == 0
+    # The reported symptom: the entity's search-index rows survive the delete.
+    assert doomed_search_count_after.scalar_one() == 0
+    # The on-disk survivor is untouched by the delete cascade.
+    assert survivor_entity is not None
+    assert survivor_entity.id == keeper_id
+
+
+async def test_local_project_index_incremental_reindex_keeps_file_during_transient_read_error(
+    test_project: Project,
+    project_config,
+    entity_repository,
+    session_maker: async_sessionmaker[AsyncSession],
+    config_manager,
+    monkeypatch,
+) -> None:
+    """Regression (Customization 4, conservative guard): a transient storage
+    error during the incremental-reindex scan (a checksum read that raises
+    OSError for a file that still exists) MUST NOT delete that file's entity or
+    search-index rows. The observed-file source carries unreadable files through
+    change detection so a mount hiccup never looks like a mass delete."""
+    del config_manager
+
+    note_path = project_config.home / "volatile.md"
+    note_path.write_text(
+        """---
+title: Volatile
+type: note
+---
+# Volatile
+
+- [tech] content that must survive a transient read error
+""",
+        encoding="utf-8",
+    )
+
+    # Index the note first so it has entity + search-index rows to protect.
+    await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        force_full=True,
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        entity_before = await entity_repository.get_by_file_path(session, "volatile.md")
+        assert entity_before is not None
+        volatile_id = entity_before.id
+        search_count_before = await session.execute(
+            text("SELECT COUNT(*) FROM search_index WHERE project_id = :pid AND entity_id = :eid"),
+            {"pid": test_project.id, "eid": volatile_id},
+        )
+        assert search_count_before.scalar_one() >= 1
+
+    # Trigger: force the observed-file source to treat the file as unreadable on
+    # the next scan by raising OSError from FileService.compute_checksum. The file
+    # still exists on disk (touched so the mtime/size reuse heuristic misses and
+    # compute_checksum is actually called), simulating a transient permission or
+    # mount error rather than a real delete.
+    os.utime(note_path, ns=(10**9, 10**9))
+
+    original_compute_checksum = FileService.compute_checksum
+
+    async def transient_compute_checksum(self, path):  # type: ignore[no-untyped-def]
+        if str(path).endswith("volatile.md"):
+            raise OSError("simulated transient read error")
+        return await original_compute_checksum(self, path)
+
+    monkeypatch.setattr(FileService, "compute_checksum", transient_compute_checksum)
+
+    # The incremental reindex must NOT delete the entity despite the read error.
+    await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        survivor_entity = await session.get(Entity, volatile_id)
+        search_count_after = await session.execute(
+            text("SELECT COUNT(*) FROM search_index WHERE project_id = :pid AND entity_id = :eid"),
+            {"pid": test_project.id, "eid": volatile_id},
+        )
+
+    # The file still exists, so a transient read error must never delete it.
+    assert survivor_entity is not None
+    assert survivor_entity.id == volatile_id
+    assert search_count_after.scalar_one() >= 1
