@@ -20,9 +20,12 @@ Two things to know about the design of this file:
 
 from __future__ import annotations
 
+import asyncio
 import os
+import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -381,3 +384,148 @@ async def test_server_deferral_excludes_only_held_projects(
     # After release, test-project is watched again (no lock → server starts watcher).
     watched_again = await build(None)._select_projects_to_watch()
     assert {p.name for p in watched_again} == {"test-project", "other-proj"}
+
+
+# ---------------------------------------------------------------------------
+# startup indexing: bm watch replicates the MCP recipe (recover + background
+# initial project index) so edits made while the watcher was down are indexed
+# on the next start. _run_watcher lives in cli/** (coverage-omitted), so these
+# prove the behavior through the real recipe and the real shutdown path.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watch_startup_recipe_indexes_pre_start_edit(
+    app_config, config_manager, test_project, project_config, engine_factory
+) -> None:
+    """An edit made before bm watch starts is indexed by the startup recipe.
+
+    The defining regression: _run_watcher now runs the MCP startup recipe
+    (recover + a background run_initial_project_index), so a file that changed
+    while no watcher was running is indexed on the next start — without any
+    further file event. The recipe is assembled exactly as _run_watcher
+    assembles it (mirroring test_watch_dependency_assembly_indexes_a_new_file).
+    """
+    from basic_memory.index.local_project import LocalProjectIndexRuntimeFactory
+    from basic_memory.services.initialization import (
+        recover_project_materializations,
+        run_initial_project_index,
+    )
+
+    _, session_maker = engine_factory
+
+    # Create a note while NO watcher / indexer is running.
+    note_path = project_config.home / "pre-start-note.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text(
+        "# Pre-start Note\n\n- [note] edited before the watcher started\n",
+        encoding="utf-8",
+    )
+
+    # Run the MCP startup recipe exactly as _run_watcher does: recover, then an
+    # incremental project index (force_full defaults to False). read_cache is
+    # omitted (None), matching the CLI.
+    await recover_project_materializations(test_project, session_maker)
+    await run_initial_project_index(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(),
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        entity = await EntityRepository(project_id=test_project.id).get_by_file_path(
+            session, "pre-start-note.md"
+        )
+
+    assert entity is not None
+    assert entity.file_path == "pre-start-note.md"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_run_watcher_cancels_background_index_on_stop(
+    app_config, config_manager, test_project, project_config, engine_factory, monkeypatch
+) -> None:
+    """Stopping bm watch cancels the in-flight background startup index.
+
+    Exercises _run_watcher's shutdown path: the SIGTERM handler (_request_stop)
+    cancels the background index task before the watcher task, so no pending
+    task outlives the watcher (no "Task was destroyed but it is pending").
+    """
+    from basic_memory.cli.commands.watch import _run_watcher
+    from basic_memory.services import initialization as init_module
+
+    # config_manager / project_config are fixtures that set up the env; only
+    # app_config is passed to _run_watcher. engine_factory aligns db._engine,
+    # so _run_watcher's get_or_create_db reuses the test engine (no patching).
+    del config_manager, project_config
+
+    # Recovery is irrelevant to the lifecycle under test; short-circuit it.
+    async def fake_recover(project, session_maker, *, read_cache=None):  # noqa: ANN001
+        del project, session_maker, read_cache
+        return None
+
+    monkeypatch.setattr(init_module, "recover_project_materializations", fake_recover)
+
+    # The background index stays pending until cancelled, recording the
+    # cancellation so the test can assert it without holding a task reference.
+    index_started = asyncio.Event()
+    index_cancelled = asyncio.Event()
+
+    async def fake_index(project, *, runtime_factory):  # noqa: ANN001
+        del project, runtime_factory
+        index_started.set()
+        try:
+            await asyncio.Event().wait()  # block until cancelled
+        except asyncio.CancelledError:
+            index_cancelled.set()
+            raise
+
+    monkeypatch.setattr(init_module, "run_initial_project_index", fake_index)
+
+    # WatchService.run() blocks (the watch loop); signals readiness once entered.
+    watch_ready = asyncio.Event()
+
+    class _BlockingWatchService:
+        def __init__(self, **kwargs):  # noqa: ANN003
+            del kwargs
+
+        async def run(self) -> None:
+            watch_ready.set()
+            await asyncio.Event().wait()  # block until cancelled
+
+    monkeypatch.setattr("basic_memory.index.watch_service.WatchService", _BlockingWatchService)
+
+    # Capture the SIGTERM handler _run_watcher installs so the test can invoke
+    # the real _request_stop path without sending an OS signal to the process.
+    loop = asyncio.get_running_loop()
+    original_add_signal_handler = loop.add_signal_handler
+    stop_handlers: list[Callable[[], None]] = []
+
+    def capturing_add_signal_handler(sig, callback, *args):  # noqa: ANN001, ANN002
+        if sig == signal.SIGTERM:
+            stop_handlers.append(callback)
+            return
+        return original_add_signal_handler(sig, callback, *args)
+
+    monkeypatch.setattr(loop, "add_signal_handler", capturing_add_signal_handler)
+
+    watcher_task = asyncio.create_task(_run_watcher(app_config, test_project.name))
+
+    # Both the watch loop and the background index are now in-flight.
+    await asyncio.wait_for(watch_ready.wait(), timeout=10)
+    await asyncio.wait_for(index_started.wait(), timeout=10)
+
+    # Trigger the real stop path (_request_stop): cancel the index task, then
+    # the watcher task. The watcher ends via CancelledError — graceful, exactly
+    # as the bm watch command treats SIGTERM.
+    stop_handlers[0]()
+    with pytest.raises(asyncio.CancelledError):
+        await watcher_task
+
+    # The background index was cancelled (not abandoned).
+    await asyncio.wait_for(index_cancelled.wait(), timeout=5)
+    assert index_cancelled.is_set()
+
+    # No stray task lingers on the loop (clean shutdown, no leak).
+    pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task()]
+    assert pending == []

@@ -206,13 +206,27 @@ def watch(
 
 
 async def _run_watcher(config: BasicMemoryConfig, project: str) -> None:
-    """Assemble WatchService dependencies (as the server does) and run it."""
+    """Assemble WatchService dependencies and run it, mirroring the MCP startup.
+
+    Beyond watching, this replicates the MCP file-indexing startup recipe
+    (``services.initialization.initialize_file_indexing``) for the constrained
+    project: recover stuck note materializations, then start an incremental
+    project index as a background task concurrent with the watch loop. Edits
+    made while the watcher was down are therefore indexed on the next start
+    rather than silently dropped. The background index task is cancelled on
+    shutdown so it does not outlive the watcher.
+    """
     # Deferred: basic_memory.db pulls SQLAlchemy + Alembic, which must not load
     # at CLI import time (#886), mirroring command_utils.run_with_cleanup.
     from basic_memory import db
+    from basic_memory.index.local_project import LocalProjectIndexRuntimeFactory
     from basic_memory.index.local_runtime import LocalWatchEventIndexRuntimeFactory
     from basic_memory.index.watch_service import WatchService
     from basic_memory.repository import ProjectRepository
+    from basic_memory.services.initialization import (
+        recover_project_materializations,
+        run_initial_project_index,
+    )
 
     _, session_maker = await db.get_or_create_db(
         db_path=config.database_path,
@@ -220,9 +234,51 @@ async def _run_watcher(config: BasicMemoryConfig, project: str) -> None:
         config=config,
     )
 
+    project_repository = ProjectRepository()
+
+    # --- MCP startup recipe: resolve project, recover, index ----------------
+    #
+    # Faithful standalone replication of initialize_file_indexing's per-project
+    # startup (services/initialization.py:275-348): recover stuck note writes,
+    # then a concurrent background incremental index, so edits made while the
+    # watcher was down are picked up on start rather than silently dropped.
+
+    # Resolve the Project ORM row (the recipe needs the row, not just the name),
+    # mirroring initialize_file_indexing's get_active_projects + name filter.
+    async with db.scoped_session(session_maker) as session:
+        active_projects = await project_repository.get_active_projects(session)
+    project_row = next((p for p in active_projects if p.name == project), None)
+
+    # Decide whether the startup index runs. Not-found → clear error (watch
+    # only); cloud / not-locally-syncable → skip (no local files to scan),
+    # mirroring initialize_file_indexing's is_locally_syncable guard.
+    if project_row is None:
+        logger.error(f"Project '{project}' not found in database; skipping startup index")
+        index_project = None
+    elif not config.is_locally_syncable(project_row.name, project_row.path):
+        logger.info(f"Project '{project}' is not locally indexable; skipping startup index")
+        index_project = None
+    else:
+        index_project = project_row
+
+    # Recover runs to convergence before the scan (awaited); the index runs
+    # concurrent with the watch loop (not a blocking pre-scan). read_cache is
+    # omitted (None) — the CLI holds no host-owned semantic cache. index_task is
+    # tracked so _request_stop can cancel it on shutdown (no leaked task).
+    index_task: asyncio.Task[None] | None = None
+    if index_project is not None:
+        await recover_project_materializations(index_project, session_maker)
+        index_task = asyncio.create_task(
+            run_initial_project_index(
+                index_project,
+                runtime_factory=LocalProjectIndexRuntimeFactory(),
+            )
+        )
+        logger.info(f"Started background startup index for project: {project}")
+
     watch_service = WatchService(
         app_config=config,
-        project_repository=ProjectRepository(),
+        project_repository=project_repository,
         session_maker=session_maker,
         quiet=False,
         event_index_runtime_factory=LocalWatchEventIndexRuntimeFactory(
@@ -241,6 +297,10 @@ async def _run_watcher(config: BasicMemoryConfig, project: str) -> None:
 
     def _request_stop() -> None:
         logger.info("Stop signal received; shutting down watcher")
+        # Cancel the background startup index first so it does not outlive the
+        # watcher (avoids "Task was destroyed but it is pending").
+        if index_task is not None and not index_task.done():
+            index_task.cancel()
         if task is not None:
             task.cancel()
 
