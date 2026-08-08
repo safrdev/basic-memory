@@ -277,6 +277,7 @@ async def to_search_results(
                         external_id=parent_entity.external_id if parent_entity else None,
                         content=result.content,
                         matched_chunk=result.matched_chunk_text,
+                        fts_matched=result.fts_matched,
                         file_path=_required_str(result.file_path, "file_path"),
                         updated_at=result.updated_at,
                         metadata=result.metadata,

@@ -393,6 +393,7 @@ def _format_search_markdown(
         if r.external_id:
             parts.append(f"- external_id: {r.external_id}")
         parts.append(f"- score: {r.score:.4f}")
+        parts.append(f"- lexical: {'yes' if r.fts_matched else 'no'}")
         if r.matched_chunk:
             parts.append(f"- match: {r.matched_chunk[:200]}")
         parts.append("")

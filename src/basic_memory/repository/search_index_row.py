@@ -44,6 +44,10 @@ class SearchIndexRow:
     # Matched chunk text from vector search (the actual content that matched the query)
     matched_chunk_text: Optional[str] = None
 
+    # Whether the lexical (FTS) retrieval leg returned this row. Computed in the
+    # retrieval hot path (never persisted); False for pure-vector / semantic hits.
+    fts_matched: bool = False
+
     CONTENT_DISPLAY_LIMIT = 4000
 
     @classmethod

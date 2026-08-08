@@ -136,6 +136,10 @@ class SearchResult(BaseModel):
     permalink: Optional[str]
     content: Optional[str] = None
     matched_chunk: Optional[str] = None
+    # True when the lexical (FTS) retrieval leg returned the row; False for
+    # vector-only hits. None only as schema tolerance — every populated result
+    # sets a real bool so exclude_none serialization never drops it.
+    fts_matched: Optional[bool] = None
     file_path: str
     updated_at: Optional[datetime] = None
 

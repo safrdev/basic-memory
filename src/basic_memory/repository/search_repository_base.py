@@ -2196,7 +2196,7 @@ class SearchRepositoryBase(ABC):
             # Outcome: FTS-only results get full content_snippet as matched_chunk.
             if row.matched_chunk_text is None and row.content_snippet:
                 row = replace(row, matched_chunk_text=row.content_snippet)
-            return replace(row, score=fused_score)
+            return replace(row, score=fused_score, fts_matched=fts_scores.get(row_key, 0.0) > 0)
 
         # Rerank the top fused candidates before paginating. When reranking is active
         # we materialize the whole candidate list (cheap next to a cross-encoder call)

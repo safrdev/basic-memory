@@ -1045,6 +1045,12 @@ class SQLiteSearchRepository(SearchRepositoryBase):
                 raise
 
         results = [SearchIndexRow.from_mapping(row._asdict()) for row in rows]
+        # Pure FTS / title / permalink retrieval is unambiguously lexical, so every
+        # row it returns matched the FTS leg. Internal FTS calls from _search_hybrid
+        # / _search_vector_only are re-derived (or used only as filter keys), so this
+        # tag never leaks into vector-only results.
+        for result in results:
+            result.fts_matched = True
 
         logger.trace(f"Found {len(results)} search results")
         for r in results:
