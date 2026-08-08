@@ -222,6 +222,7 @@ async def _run_watcher(config: BasicMemoryConfig, project: str) -> None:
     from basic_memory.index.local_project import LocalProjectIndexRuntimeFactory
     from basic_memory.index.local_runtime import LocalWatchEventIndexRuntimeFactory
     from basic_memory.index.watch_service import WatchService
+    from basic_memory.models import Project
     from basic_memory.repository import ProjectRepository
     from basic_memory.services.initialization import (
         recover_project_materializations,
@@ -268,12 +269,23 @@ async def _run_watcher(config: BasicMemoryConfig, project: str) -> None:
     index_task: asyncio.Task[None] | None = None
     if index_project is not None:
         await recover_project_materializations(index_project, session_maker)
-        index_task = asyncio.create_task(
-            run_initial_project_index(
-                index_project,
-                runtime_factory=LocalProjectIndexRuntimeFactory(),
-            )
-        )
+        project_index_runtime_factory = LocalProjectIndexRuntimeFactory()
+
+        # Mirrors initialize_file_indexing's index_project_background: a failure
+        # in the startup scan is logged (not a silent "Task exception was never
+        # retrieved") without affecting the separate watch loop. CancelledError
+        # is a BaseException, so it is not caught here and propagates for clean
+        # SIGTERM shutdown (the task is cancelled in _request_stop).
+        async def index_project_background(project: Project) -> None:
+            try:
+                await run_initial_project_index(
+                    project,
+                    runtime_factory=project_index_runtime_factory,
+                )
+            except Exception as e:  # pragma: no cover - defensive startup guard
+                logger.error(f"Error in background project index for project {project.name}: {e}")
+
+        index_task = asyncio.create_task(index_project_background(index_project))
         logger.info(f"Started background startup index for project: {project}")
 
     watch_service = WatchService(
