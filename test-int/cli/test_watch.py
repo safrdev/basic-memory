@@ -529,3 +529,79 @@ async def test_run_watcher_cancels_background_index_on_stop(
     # No stray task lingers on the loop (clean shutdown, no leak).
     pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task()]
     assert pending == []
+
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_run_watcher_logs_background_index_error_without_propagating(
+    app_config, config_manager, test_project, project_config, engine_factory, monkeypatch
+) -> None:
+    """A non-cancellation failure in the startup index is logged, not propagated.
+
+    Mirrors the MCP's index_project_background guard: the background task wraps
+    run_initial_project_index in try/except so a scan failure is logged (not a
+    silent "Task exception was never retrieved") and the watch loop is unaffected.
+    """
+    from basic_memory.cli.commands.watch import _run_watcher
+    from basic_memory.services import initialization as init_module
+
+    del config_manager, project_config  # fixtures set up the env; unused directly
+
+    async def fake_recover(project, session_maker, *, read_cache=None):  # noqa: ANN001
+        del project, session_maker, read_cache
+        return None
+
+    monkeypatch.setattr(init_module, "recover_project_materializations", fake_recover)
+
+    # The startup index raises a non-cancellation error — the exact case the guard
+    # must swallow + log. index_done signals the raise has occurred.
+    index_done = asyncio.Event()
+
+    async def failing_index(project, *, runtime_factory):  # noqa: ANN001
+        del project, runtime_factory
+        try:
+            raise RuntimeError("boom: startup index failed")
+        finally:
+            index_done.set()
+
+    monkeypatch.setattr(init_module, "run_initial_project_index", failing_index)
+
+    # Capture the background index task so we can assert its exception state.
+    captured_tasks: list[asyncio.Task[None]] = []
+    original_create_task = asyncio.create_task
+
+    def capture_create_task(coro):  # noqa: ANN001
+        task = original_create_task(coro)
+        if getattr(getattr(coro, "cr_code", None), "co_name", "") == "index_project_background":
+            captured_tasks.append(task)
+        return task
+
+    monkeypatch.setattr("basic_memory.cli.commands.watch.asyncio.create_task", capture_create_task)
+
+    # WatchService.run() lets the index task raise (then get caught) and returns,
+    # proving the watch loop is unaffected by the index failure.
+    class _YieldingWatchService:
+        def __init__(self, **kwargs):  # noqa: ANN003
+            del kwargs
+
+        async def run(self) -> None:
+            await index_done.wait()
+            await asyncio.sleep(0)  # let the guard's except run to completion
+
+    monkeypatch.setattr("basic_memory.index.watch_service.WatchService", _YieldingWatchService)
+
+    # _run_watcher installs a SIGTERM handler; stub it (irrelevant here) so it
+    # does not register on the test loop.
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *a, **k: None)
+
+    # Completes normally: the index error is caught inside the background task.
+    await _run_watcher(app_config, test_project.name)
+
+    assert len(captured_tasks) == 1
+    index_task = captured_tasks[0]
+    # The guard swallowed the error — the task has no un-retrieved exception.
+    # (Without the guard this would raise RuntimeError / exception() != None.)
+    await asyncio.wait_for(index_task, timeout=5)
+    assert index_task.exception() is None
