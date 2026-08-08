@@ -40,6 +40,7 @@ class FakeRow:
     updated_at: str | None = None
     project_id: int = 1
     matched_chunk_text: str | None = None
+    fts_matched: bool = False
 
 
 class ConcreteSearchRepo(SearchRepositoryBase):
